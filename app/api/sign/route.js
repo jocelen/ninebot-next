@@ -8,9 +8,13 @@ import 'moment/locale/zh-cn';
 moment.locale('zh-cn');
 const BJ_OFFSET = 8;
 
+// === Vercel Serverless 配置 (核心优化：防止 10s 超时被强杀) ===
+export const maxDuration = 60; // 允许执行最长 60 秒
+export const dynamic = 'force-dynamic';
+
 // === 核心配置 (完全还原稳定版 Headers，切勿删除任何字段) ===
 const CONFIG = {
-    timeout: 10000,
+    timeout: 8000,
     headers: {
         "Accept": "application/json, text/plain, */*",
         "Accept-Encoding": "gzip, deflate, br",
@@ -58,13 +62,18 @@ class NineBot {
                 });
                 return response.data;
             } catch (error) {
+                const status = error.response?.status;
+                // 若明确是 401/403 等鉴权问题，重试无意义，直接抛出
+                if (status === 401 || status === 403) {
+                    throw error;
+                }
+
                 const isLastAttempt = i === retries - 1;
                 if (isLastAttempt) {
                     throw error;
                 }
-                const waitTime = 1000; // Fixed 1 second delay between retries
-                // Only log if it's a retry event to avoid cluttering normal logs unless verbose
-                console.log(`[${this.name}] 请求失败 (尝试 ${i + 1}/${retries})，等待重试... 错误: ${error.message}`);
+                const waitTime = (i + 1) * 1500; // 阶梯退避重试 (1.5s, 3s)
+                console.log(`[${this.name}] 请求失败 (尝试 ${i + 1}/${retries})，${waitTime}ms 后重试... 错误: ${error.message}`);
                 
                 await new Promise(resolve => setTimeout(resolve, waitTime));
             }
@@ -81,17 +90,20 @@ class NineBot {
             try {
                 statusRes = await this.makeRequest("get", `${this.endpoints.status}?t=${timestamp}`);
             } catch (e) {
-                const errDetail = e.response ? `HTTP ${e.response.status}` : e.message;
+                const errDetail = e.response ? `HTTP ${e.response.status} (${e.response.statusText || 'Error'})` : e.message;
                 this.log("验证失败", errDetail);
-                return { status: "error", summary: "接口请求失败", logs: this.msg, consecutiveDays: 0 };
+                return { status: "error", summary: `网络/接口失败: ${errDetail}`, logs: this.msg, consecutiveDays: 0 };
             }
 
             if (statusRes.code !== 0) {
-                this.log("验证失败", `Code=${statusRes.code}, Msg=${statusRes.msg}`);
-                return { status: "error", summary: `Token无效: ${statusRes.msg}`, logs: this.msg, consecutiveDays: 0 };
+                const msg = statusRes.msg || `Code ${statusRes.code}`;
+                this.log("验证失败", msg);
+                const isTokenError = statusRes.code === 401 || statusRes.code === 10001 || /token|登录|认证|auth/i.test(msg);
+                const summary = isTokenError ? `Token失效，需重新抓包: ${msg}` : `接口返回异常: ${msg}`;
+                return { status: "error", summary, logs: this.msg, consecutiveDays: 0 };
             }
 
-            const data = statusRes.data;
+            const data = statusRes.data || {};
             const consecutiveDays = data.consecutiveDays || 0;
             const completed = data.currentSignStatus === 1;
 
@@ -124,15 +136,15 @@ class NineBot {
         } catch (error) {
             const errInfo = error.response?.data?.msg || error.message;
             this.log("系统异常", errInfo);
-            return { status: "error", summary: "脚本出错", logs: this.msg, consecutiveDays: 0 };
+            return { status: "error", summary: `异常: ${errInfo}`, logs: this.msg, consecutiveDays: 0 };
         }
     }
 }
 
-// === 获取今日诗词 (创意部分) ===
+// === 获取今日诗词 (创意部分，增加短超时防止阻塞通知) ===
 async function getPoetry() {
     try {
-        const res = await axios.get("https://v1.jinrishici.com/all.json", { timeout: 3000 });
+        const res = await axios.get("https://v1.jinrishici.com/all.json", { timeout: 2000 });
         if (res.data && res.data.content) {
             return {
                 content: res.data.content,
@@ -141,7 +153,7 @@ async function getPoetry() {
             };
         }
     } catch (e) {
-        console.error("诗词获取超时", e.message);
+        console.error("诗词获取超时或跳过", e.message);
     }
     return { content: "生活原本沉闷，但跑起来就有风。", author: "九号", origin: "致骑士" };
 }

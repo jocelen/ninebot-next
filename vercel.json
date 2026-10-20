@@ -1,8 +1,9 @@
 {
+  "regions": ["hkg1"],
   "crons": [
     {
       "path": "/api/sign",
-      "schedule": "3 0 * * *"
+      "schedule": "0 23 * * *"
     }
   ]
 }

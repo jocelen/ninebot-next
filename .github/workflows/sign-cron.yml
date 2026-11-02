@@ -1,0 +1,47 @@
+name: Ninebot Auto Sign
+
+on:
+  schedule:
+    # 每天北京时间 07:00, 08:00, 09:00, 12:00, 18:00 执行保底
+    # UTC 时间相差 8 小时:
+    # 23:00 UTC = 07:00 北京时间
+    # 00:00 UTC = 08:00 北京时间
+    # 01:00 UTC = 09:00 北京时间
+    # 04:00 UTC = 12:00 北京时间
+    # 10:00 UTC = 18:00 北京时间
+    - cron: '0 23,0,1,4,10 * * *'
+  workflow_dispatch:
+    inputs:
+      force_bark:
+        description: '是否强制推送 Bark (即使今日已签)'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run sign runner
+        env:
+          NINEBOT_ACCOUNTS: ${{ secrets.NINEBOT_ACCOUNTS }}
+          NINEBOT_DEVICE_ID: ${{ secrets.NINEBOT_DEVICE_ID }}
+          NINEBOT_AUTHORIZATION: ${{ secrets.NINEBOT_AUTHORIZATION }}
+          NINEBOT_NAME: ${{ secrets.NINEBOT_NAME }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_URL: ${{ secrets.BARK_URL }}
+          BARK_GROUP: ${{ secrets.BARK_GROUP }}
+          FORCE_BARK: ${{ inputs.force_bark }}
+        run: node scripts/sign-runner.mjs

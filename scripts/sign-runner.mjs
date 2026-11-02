@@ -1,0 +1,271 @@
+import axios from 'axios';
+import moment from 'moment';
+import 'moment/locale/zh-cn.js';
+import dotenv from 'dotenv';
+
+dotenv.config();
+
+moment.locale('zh-cn');
+const BJ_OFFSET = 8;
+
+const CONFIG = {
+    timeout: 8000,
+    headers: {
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Accept-Language": "zh-CN,zh-Hans;q=0.9",
+        "Content-Type": "application/json",
+        "Host": "cn-cbu-gateway.ninebot.com",
+        "Origin": "https://h5-bj.ninebot.com",
+        "Referer": "https://h5-bj.ninebot.com/",
+        "from_platform_1": "1",
+        "language": "zh",
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Segway v6 C 609033420",
+    }
+};
+
+class NineBot {
+    constructor(deviceId, authorization, name) {
+        this.msg = [];
+        this.name = name;
+        this.deviceId = deviceId;
+        this.headers = {
+            ...CONFIG.headers,
+            "Authorization": authorization ? authorization.trim() : "",
+        };
+        this.endpoints = {
+            sign: "https://cn-cbu-gateway.ninebot.com/portal/api/user-sign/v2/sign",
+            status: "https://cn-cbu-gateway.ninebot.com/portal/api/user-sign/v2/status"
+        };
+    }
+
+    log(name, value) {
+        this.msg.push({ name, value });
+        console.log(`[${this.name}] ${name}: ${value}`);
+    }
+
+    async makeRequest(method, url, data = null, retries = 3) {
+        for (let i = 0; i < retries; i++) {
+            try {
+                const response = await axios({
+                    method,
+                    url,
+                    data,
+                    headers: this.headers,
+                    timeout: CONFIG.timeout
+                });
+                return response.data;
+            } catch (error) {
+                const status = error.response?.status;
+                if (status === 401 || status === 403) {
+                    throw error;
+                }
+                const isLastAttempt = i === retries - 1;
+                if (isLastAttempt) {
+                    throw error;
+                }
+                const waitTime = (i + 1) * 1500;
+                console.log(`[${this.name}] 请求失败 (尝试 ${i + 1}/${retries})，${waitTime}ms 后重试... 错误: ${error.message}`);
+                await new Promise(resolve => setTimeout(resolve, waitTime));
+            }
+        }
+    }
+
+    async run(checkOnly = false) {
+        try {
+            const timestamp = moment().utcOffset(BJ_OFFSET).valueOf();
+
+            // 1. 验证状态
+            let statusRes;
+            try {
+                statusRes = await this.makeRequest("get", `${this.endpoints.status}?t=${timestamp}`);
+            } catch (e) {
+                const errDetail = e.response ? `HTTP ${e.response.status} (${e.response.statusText || 'Error'})` : e.message;
+                this.log("验证失败", errDetail);
+                return { status: "error", summary: `网络/接口失败: ${errDetail}`, logs: this.msg, consecutiveDays: 0 };
+            }
+
+            if (statusRes.code !== 0) {
+                const msg = statusRes.msg || `Code ${statusRes.code}`;
+                this.log("验证失败", msg);
+                const isTokenError = statusRes.code === 401 || statusRes.code === 10001 || /token|登录|认证|auth/i.test(msg);
+                const summary = isTokenError ? `Token失效，需重新抓包: ${msg}` : `接口返回异常: ${msg}`;
+                return { status: "error", summary, logs: this.msg, consecutiveDays: 0 };
+            }
+
+            const data = statusRes.data || {};
+            const consecutiveDays = data.consecutiveDays || 0;
+            const completed = data.currentSignStatus === 1;
+
+            this.log("连续签到", `${consecutiveDays}天`);
+
+            if (completed) {
+                this.log("状态", "今日已签到");
+                return { status: "skipped", summary: "今日已签", logs: this.msg, consecutiveDays };
+            }
+
+            if (checkOnly) {
+                this.log("状态", "尚未签到");
+                return { status: "waiting", summary: "等待签到", logs: this.msg, consecutiveDays };
+            }
+
+            this.log("动作", "执行签到中...");
+            const signRes = await this.makeRequest("post", this.endpoints.sign, { deviceId: this.deviceId.trim() });
+
+            if (signRes.code === 0) {
+                this.log("结果", "签到成功 🎉");
+                return { status: "success", summary: "签到成功", logs: this.msg, consecutiveDays: consecutiveDays + 1 };
+            } else {
+                this.log("结果", `失败: ${signRes.msg}`);
+                return { status: "error", summary: signRes.msg || "签到失败", logs: this.msg, consecutiveDays };
+            }
+        } catch (error) {
+            const errInfo = error.response?.data?.msg || error.message;
+            this.log("系统异常", errInfo);
+            return { status: "error", summary: `异常: ${errInfo}`, logs: this.msg, consecutiveDays: 0 };
+        }
+    }
+}
+
+async function getPoetry() {
+    try {
+        const res = await axios.get("https://v1.jinrishici.com/all.json", { timeout: 2000 });
+        if (res.data && res.data.content) {
+            return {
+                content: res.data.content,
+                author: res.data.author,
+                origin: res.data.origin
+            };
+        }
+    } catch (e) {
+        console.error("诗词获取超时或跳过", e.message);
+    }
+    return { content: "生活原本沉闷，但跑起来就有风。", author: "九号", origin: "致骑士" };
+}
+
+async function sendBark(title, body, group = "Ninebot") {
+    const key = process.env.BARK_KEY ? process.env.BARK_KEY.trim() : "";
+    if (!key) {
+        console.log("未配置 BARK_KEY，跳过 Bark 推送。");
+        return;
+    }
+
+    try {
+        const baseUrl = process.env.BARK_URL || 'https://api.day.app';
+        const encodedTitle = encodeURIComponent(title);
+        const encodedBody = encodeURIComponent(body);
+        const encodedGroup = encodeURIComponent(process.env.BARK_GROUP || group);
+
+        const url = `${baseUrl.replace(/\/+$/, '')}/${key}/${encodedTitle}/${encodedBody}?group=${encodedGroup}&icon=https://cdn-icons-png.flaticon.com/512/15220/15220391.png`;
+
+        await axios.get(url, { timeout: 5000 });
+        console.log("Bark 推送成功 ✅");
+    } catch (e) {
+        console.error("Bark 推送失败 ❌:", e.message);
+    }
+}
+
+async function main() {
+    let accounts = [];
+
+    if (process.env.NINEBOT_ACCOUNTS) {
+        try {
+            accounts = JSON.parse(process.env.NINEBOT_ACCOUNTS);
+        } catch (e) {
+            console.error("NINEBOT_ACCOUNTS JSON解析失败:", e.message);
+        }
+    } else if (process.env.NINEBOT_DEVICE_ID) {
+        accounts.push({
+            name: process.env.NINEBOT_NAME || "默认账号",
+            deviceId: (process.env.NINEBOT_DEVICE_ID || "").trim(),
+            authorization: (process.env.NINEBOT_AUTHORIZATION || "").trim()
+        });
+    }
+
+    if (!accounts.length) {
+        console.error("❌ 未检测到有效的账号配置，请配置环境变量 NINEBOT_ACCOUNTS 或 NINEBOT_DEVICE_ID / NINEBOT_AUTHORIZATION");
+        process.exit(1);
+    }
+
+    console.log(`\n========================================`);
+    console.log(`九号自动签到任务开始 [${moment().utcOffset(BJ_OFFSET).format('YYYY-MM-DD HH:mm:ss')}]`);
+    console.log(`检测到 ${accounts.length} 个账号`);
+    console.log(`========================================\n`);
+
+    const results = [];
+    for (const acc of accounts) {
+        const safeAuth = acc.authorization ? acc.authorization.trim() : "";
+        const safeId = acc.deviceId ? acc.deviceId.trim() : "";
+        const bot = new NineBot(safeId, safeAuth, acc.name);
+        const res = await bot.run(false);
+        results.push({ name: acc.name, ...res });
+    }
+
+    console.log(`\n========================================`);
+    console.log(`签到结果汇总:`);
+    results.forEach(r => {
+        console.log(`  - [${r.name}] 状态: ${r.status} | 摘要: ${r.summary} | 连签: ${r.consecutiveDays}天`);
+    });
+    console.log(`========================================\n`);
+
+    const forceBark = process.env.FORCE_BARK === 'true';
+    const hasSuccess = results.some(r => r.status === 'success');
+    const hasError = results.some(r => r.status === 'error');
+    const allSkipped = results.every(r => r.status === 'skipped');
+
+    // 智能推送策略：
+    // 1. 如果有新签到成功 (hasSuccess) -> 推送
+    // 2. 如果有失败异常 (hasError) -> 推送报警
+    // 3. 如果手动强制推送 (forceBark) -> 推送
+    // 4. 如果全部是 skipped (今日已签) 且未强制推送 -> 跳过推送，避免每日多次保底轮询时轰炸打扰
+    const shouldSendBark = forceBark || hasSuccess || hasError;
+
+    if (shouldSendBark) {
+        const poem = await getPoetry();
+        const dateStr = moment().utcOffset(BJ_OFFSET).format('MM-DD dddd');
+        const isAllSuccess = results.every(r => r.status === 'success' || r.status === 'skipped');
+        const titleIcon = isAllSuccess ? "🛵" : "🚨";
+        const title = `${titleIcon} 九号出行 • ${dateStr}`;
+
+        let body = "";
+        results.forEach((r, index) => {
+            let statusIcon = "";
+            let statusText = "";
+            switch (r.status) {
+                case 'success': statusIcon = "✅"; statusText = "签到成功"; break;
+                case 'skipped': statusIcon = "☕️"; statusText = "今日已签"; break;
+                case 'error': statusIcon = "❌"; statusText = "执行失败"; break;
+                default: statusIcon = "❓"; statusText = "未知状态";
+            }
+            body += `\n「 ${r.name} 」 ${statusIcon} - ${statusText}\n`;
+            body += `\n${statusText}  |  📅 连签 ${r.consecutiveDays} 天\n`;
+            if (r.status === 'error') {
+                body += `👉 错误: ${r.summary}\n`;
+            }
+            if (index < results.length - 1) {
+                body += `────────────────\n`;
+            }
+        });
+
+        body += `\n━━━━━━━━━━━━━━\n\n`;
+        body += `❝ ${poem.content} ❞\n`;
+        body += `\n                  —— ${poem.author}《${poem.origin}》`;
+
+        await sendBark(title, body);
+    } else if (allSkipped) {
+        console.log("ℹ️ 所有账号今日此前已签到完成，跳过 Bark 推送避免重复打扰。");
+    }
+
+    if (hasError) {
+        console.error("\n❌ 检测到部分或全部账号签到失败！");
+        process.exit(1);
+    } else {
+        console.log("\n✅ 全部任务执行完毕！");
+        process.exit(0);
+    }
+}
+
+main().catch(err => {
+    console.error("主流程未捕获异常:", err);
+    process.exit(1);
+});

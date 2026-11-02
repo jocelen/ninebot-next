@@ -4,7 +4,8 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "sign": "node scripts/sign-runner.mjs"
   },
   "dependencies": {
     "axios": "^1.6.2",

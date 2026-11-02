@@ -53,3 +53,4 @@ npm run sign
 
 在 GitHub 页面手动触发：
 进入仓库的 **Actions** 标签页 -> 点击左侧 **Ninebot Auto Sign** -> 点击右侧 **Run workflow** 即可立即执行一次测试。
+

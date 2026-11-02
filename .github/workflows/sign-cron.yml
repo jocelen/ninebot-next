@@ -45,3 +45,4 @@ jobs:
           BARK_GROUP: ${{ secrets.BARK_GROUP }}
           FORCE_BARK: ${{ inputs.force_bark }}
         run: node scripts/sign-runner.mjs
+

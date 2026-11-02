@@ -44,5 +44,6 @@ jobs:
           BARK_URL: ${{ secrets.BARK_URL }}
           BARK_GROUP: ${{ secrets.BARK_GROUP }}
           FORCE_BARK: ${{ inputs.force_bark }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: node scripts/sign-runner.mjs
 

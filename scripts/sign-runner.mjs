@@ -208,26 +208,41 @@ async function main() {
     });
     console.log(`========================================\n`);
 
+    const nowBj = moment().utcOffset(BJ_OFFSET);
+    const bjHour = nowBj.hour();
+    const eventName = process.env.GITHUB_EVENT_NAME || '';
+    const isManual = eventName === 'workflow_dispatch' || !process.env.GITHUB_ACTIONS;
+    // 18:00 及之后属于全天最后一趟保底重试；手动执行时也视为最终判定
+    const isFinalAttempt = isManual || bjHour >= 18;
+
     const forceBark = process.env.FORCE_BARK === 'true';
     const hasSuccess = results.some(r => r.status === 'success');
     const hasError = results.some(r => r.status === 'error');
     const allSkipped = results.every(r => r.status === 'skipped');
 
     // 智能推送策略：
-    // 1. 如果有新签到成功 (hasSuccess) -> 推送
-    // 2. 如果有失败异常 (hasError) -> 推送报警
-    // 3. 如果手动强制推送 (forceBark) -> 推送
+    // 1. 如果有新签到成功 (hasSuccess) -> 推送成功通知 🎉
+    // 2. 如果有失败异常 (hasError)：
+    //    - 最后一趟保底 (isFinalAttempt) 或手动测试 -> 推送终极报警 🚨
+    //    - 白天重试窗口 (!isFinalAttempt) -> 静默重试，不打扰用户
+    // 3. 如果手动强制推送 (forceBark) -> 强制推送
     // 4. 如果全部是 skipped (今日已签) 且未强制推送 -> 跳过推送，避免每日多次保底轮询时轰炸打扰
-    const shouldSendBark = forceBark || hasSuccess || hasError;
+    const shouldSendErrorBark = hasError && isFinalAttempt;
+    const shouldSendBark = forceBark || hasSuccess || shouldSendErrorBark;
 
     if (shouldSendBark) {
         const poem = await getPoetry();
-        const dateStr = moment().utcOffset(BJ_OFFSET).format('MM-DD dddd');
+        const dateStr = nowBj.format('MM-DD dddd');
         const isAllSuccess = results.every(r => r.status === 'success' || r.status === 'skipped');
         const titleIcon = isAllSuccess ? "🛵" : "🚨";
-        const title = `${titleIcon} 九号出行 • ${dateStr}`;
+        const titlePrefix = !isAllSuccess && isFinalAttempt ? "【终极告警】" : "";
+        const title = `${titleIcon} ${titlePrefix}九号出行 • ${dateStr}`;
 
         let body = "";
+        if (!isAllSuccess && isFinalAttempt) {
+            body += `⚠️ 今日多次重试均未成功，请在 24:00 前尽快检查 Token 或手动签到！\n────────────────\n`;
+        }
+
         results.forEach((r, index) => {
             let statusIcon = "";
             let statusText = "";
@@ -252,13 +267,23 @@ async function main() {
         body += `\n                  —— ${poem.author}《${poem.origin}》`;
 
         await sendBark(title, body);
-    } else if (allSkipped) {
-        console.log("ℹ️ 所有账号今日此前已签到完成，跳过 Bark 推送避免重复打扰。");
+    } else {
+        if (hasError && !isFinalAttempt) {
+            console.log(`ℹ️ [北京时间 ${bjHour}点] 部分或全部账号签到失败，但当前处于白天重试窗口（全天将在 07/08/09/12/18点 自动重试）。`);
+            console.log(`ℹ️ 静默等待下一次保底重试，暂不推送报警打扰。`);
+        } else if (allSkipped) {
+            console.log("ℹ️ 所有账号今日此前已签到完成，跳过 Bark 推送避免重复打扰。");
+        }
     }
 
     if (hasError) {
-        console.error("\n❌ 检测到部分或全部账号签到失败！");
-        process.exit(1);
+        if (isFinalAttempt) {
+            console.error("\n❌ [最终保底] 检测到账号签到失败，已触发报警！");
+            process.exit(1);
+        } else {
+            console.warn(`\n⚠️ [非最终尝试] 检测到签到异常，但全天重试尚未结束，以静默状态退出等待后续补签。`);
+            process.exit(0);
+        }
     } else {
         console.log("\n✅ 全部任务执行完毕！");
         process.exit(0);

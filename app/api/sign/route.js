@@ -105,7 +105,8 @@ class NineBot {
 
             const data = statusRes.data || {};
             const consecutiveDays = data.consecutiveDays || 0;
-            const completed = data.currentSignStatus === 1;
+            // 兼容各种返回类型 (数值 1, 字符串 "1", 布尔 true, isSign 等)
+            const completed = data.currentSignStatus == 1 || data.currentSignStatus === true || data.isSign == 1 || data.isSign === true;
 
             this.log("连续签到", `${consecutiveDays}天`);
 
@@ -125,9 +126,14 @@ class NineBot {
             this.log("动作", "执行签到中...");
             const signRes = await this.makeRequest("post", this.endpoints.sign, { deviceId: this.deviceId.trim() });
 
+            const isAlreadySigned = signRes.code === 10002 || signRes.code === 2 || /已签到|已签|重复/i.test(signRes.msg || '');
+
             if (signRes.code === 0) {
                 this.log("结果", "签到成功 🎉");
                 return { status: "success", summary: "签到成功", logs: this.msg, consecutiveDays: consecutiveDays + 1 };
+            } else if (isAlreadySigned) {
+                this.log("结果", "今日已签到 (接口确认)");
+                return { status: "skipped", summary: "今日已签", logs: this.msg, consecutiveDays: consecutiveDays };
             } else {
                 this.log("结果", `失败: ${signRes.msg}`);
                 return { status: "error", summary: signRes.msg || "签到失败", logs: this.msg, consecutiveDays: consecutiveDays };

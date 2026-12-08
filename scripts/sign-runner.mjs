@@ -1,3 +1,6 @@
+import https from 'https';
+import fs from 'fs';
+import path from 'path';
 import axios from 'axios';
 import moment from 'moment';
 import 'moment/locale/zh-cn.js';
@@ -9,7 +12,9 @@ moment.locale('zh-cn');
 const BJ_OFFSET = 8;
 
 const CONFIG = {
-    timeout: 8000,
+    // GitHub Actions 海外节点直连国内接口，晚高峰跨境抖动较大，放宽至 20s
+    timeout: 20000,
+    retryDelays: [2000, 4000, 8000, 12000],
     headers: {
         "Accept": "application/json, text/plain, */*",
         "Accept-Encoding": "gzip, deflate, br",
@@ -44,15 +49,17 @@ class NineBot {
         console.log(`[${this.name}] ${name}: ${value}`);
     }
 
-    async makeRequest(method, url, data = null, retries = 3) {
+    async makeRequest(method, url, data = null, retries = 5) {
         for (let i = 0; i < retries; i++) {
             try {
+                // 每次尝试使用全新短连接，避免复用异常半开连接触发 read ECONNRESET
                 const response = await axios({
                     method,
                     url,
                     data,
                     headers: this.headers,
-                    timeout: CONFIG.timeout
+                    timeout: CONFIG.timeout,
+                    httpsAgent: new https.Agent({ keepAlive: false })
                 });
                 return response.data;
             } catch (error) {
@@ -64,7 +71,7 @@ class NineBot {
                 if (isLastAttempt) {
                     throw error;
                 }
-                const waitTime = (i + 1) * 1500;
+                const waitTime = CONFIG.retryDelays[i] || (i + 1) * 3000;
                 console.log(`[${this.name}] 请求失败 (尝试 ${i + 1}/${retries})，${waitTime}ms 后重试... 错误: ${error.message}`);
                 await new Promise(resolve => setTimeout(resolve, waitTime));
             }
@@ -156,18 +163,29 @@ async function sendBark(title, body, group = "Ninebot") {
         return;
     }
 
-    try {
-        const baseUrl = process.env.BARK_URL || 'https://api.day.app';
-        const encodedTitle = encodeURIComponent(title);
-        const encodedBody = encodeURIComponent(body);
-        const encodedGroup = encodeURIComponent(process.env.BARK_GROUP || group);
+    const baseUrl = process.env.BARK_URL || 'https://api.day.app';
+    const encodedTitle = encodeURIComponent(title);
+    const encodedBody = encodeURIComponent(body);
+    const encodedGroup = encodeURIComponent(process.env.BARK_GROUP || group);
 
-        const url = `${baseUrl.replace(/\/+$/, '')}/${key}/${encodedTitle}/${encodedBody}?group=${encodedGroup}&icon=https://cdn-icons-png.flaticon.com/512/15220/15220391.png`;
+    const url = `${baseUrl.replace(/\/+$/, '')}/${key}/${encodedTitle}/${encodedBody}?group=${encodedGroup}&icon=https://cdn-icons-png.flaticon.com/512/15220/15220391.png`;
 
-        await axios.get(url, { timeout: 5000 });
-        console.log("Bark 推送成功 ✅");
-    } catch (e) {
-        console.error("Bark 推送失败 ❌:", e.message);
+    for (let i = 0; i < 2; i++) {
+        try {
+            await axios.get(url, {
+                timeout: 10000,
+                httpsAgent: new https.Agent({ keepAlive: false })
+            });
+            console.log("Bark 推送成功 ✅");
+            return;
+        } catch (e) {
+            if (i === 1) {
+                console.error("Bark 推送失败 ❌:", e.message);
+            } else {
+                console.log(`Bark 推送重试中... 错误: ${e.message}`);
+                await new Promise(resolve => setTimeout(resolve, 1500));
+            }
+        }
     }
 }
 
@@ -225,6 +243,30 @@ async function main() {
     const hasSuccess = results.some(r => r.status === 'success');
     const hasError = results.some(r => r.status === 'error');
     const allSkipped = results.every(r => r.status === 'skipped');
+    const isAllSuccess = !hasError && results.length > 0 && results.every(r => r.status === 'success' || r.status === 'skipped');
+
+    // 写入当日完成标记与 GitHub Actions 输出，供后续定时轮询跳过重复请求（防止晚高峰偶发超时误报）
+    if (isAllSuccess && process.env.SIGN_MARKER_FILE) {
+        try {
+            const markerPath = process.env.SIGN_MARKER_FILE;
+            fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+            const summaryLines = [
+                `completed_at=${nowBj.format('YYYY-MM-DD HH:mm:ss')} (UTC+8)`,
+                ...results.map(r => `- [${r.name}] ${r.summary} | 连签 ${r.consecutiveDays} 天`)
+            ];
+            fs.writeFileSync(markerPath, summaryLines.join('\n') + '\n', 'utf8');
+        } catch (e) {
+            console.warn("写入签到完成标记失败（不影响签到结果）:", e.message);
+        }
+    }
+
+    if (process.env.GITHUB_OUTPUT) {
+        try {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `all_success=${isAllSuccess}\n`, 'utf8');
+        } catch (e) {
+            console.warn("写入 GITHUB_OUTPUT 失败:", e.message);
+        }
+    }
 
     // 智能推送策略：
     // 1. 如果有新签到成功 (hasSuccess) -> 推送成功通知 🎉
@@ -239,7 +281,6 @@ async function main() {
     if (shouldSendBark) {
         const poem = await getPoetry();
         const dateStr = nowBj.format('MM-DD dddd');
-        const isAllSuccess = results.every(r => r.status === 'success' || r.status === 'skipped');
         const titleIcon = isAllSuccess ? "🛵" : "🚨";
         const titlePrefix = !isAllSuccess && isFinalAttempt ? "【终极告警】" : "";
         const title = `${titleIcon} ${titlePrefix}九号出行 • ${dateStr}`;
@@ -275,7 +316,7 @@ async function main() {
         await sendBark(title, body);
     } else {
         if (hasError && !isFinalAttempt) {
-            console.log(`ℹ️ [北京时间 ${bjHour}点] 部分或全部账号签到失败，但当前处于白天重试窗口（全天将在 07/08/09/12/18点 自动重试）。`);
+            console.log(`ℹ️ [北京时间 ${bjHour}点] 部分或全部账号签到失败，但当前处于白天重试窗口（全天 06:17 ~ 18:45 多时段自动重试）。`);
             console.log(`ℹ️ 静默等待下一次保底重试，暂不推送报警打扰。`);
         } else if (allSkipped) {
             console.log("ℹ️ 所有账号今日此前已签到完成，跳过 Bark 推送避免重复打扰。");

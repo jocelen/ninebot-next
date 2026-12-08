@@ -1,3 +1,4 @@
+import https from 'https';
 import { NextResponse } from 'next/server';
 import axios from 'axios';
 import moment from 'moment';
@@ -14,7 +15,7 @@ export const dynamic = 'force-dynamic';
 
 // === 核心配置 (完全还原稳定版 Headers，切勿删除任何字段) ===
 const CONFIG = {
-    timeout: 8000,
+    timeout: 10000,
     headers: {
         "Accept": "application/json, text/plain, */*",
         "Accept-Encoding": "gzip, deflate, br",
@@ -58,7 +59,8 @@ class NineBot {
                     url,
                     data,
                     headers: this.headers, // 必须使用包含完整字段的 headers
-                    timeout: CONFIG.timeout
+                    timeout: CONFIG.timeout,
+                    httpsAgent: new https.Agent({ keepAlive: false })
                 });
                 return response.data;
             } catch (error) {

@@ -25,19 +25,48 @@ jobs:
   sign:
     runs-on: ubuntu-latest
     steps:
+      - name: Get Beijing date
+        id: bj_date
+        run: echo "date=$(TZ='Asia/Shanghai' date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore today's sign completion cache
+        id: sign_cache
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ninebot-sign-state
+          key: ninebot-sign-done-${{ steps.bj_date.outputs.date }}
+
+      - name: Check if already signed today
+        id: check_state
+        run: |
+          MARKER="${{ runner.temp }}/ninebot-sign-state/done-${{ steps.bj_date.outputs.date }}"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -f "$MARKER" ]; then
+            echo "✅ 今日 (${{ steps.bj_date.outputs.date }}) 已完成全部账号签到，跳过重复巡检："
+            cat "$MARKER"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        if: steps.check_state.outputs.skip != 'true'
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        if: steps.check_state.outputs.skip != 'true'
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install dependencies
+        if: steps.check_state.outputs.skip != 'true'
         run: npm ci
 
       - name: Run sign runner
+        id: sign
+        if: steps.check_state.outputs.skip != 'true'
         env:
           NINEBOT_ACCOUNTS: ${{ secrets.NINEBOT_ACCOUNTS }}
           NINEBOT_DEVICE_ID: ${{ secrets.NINEBOT_DEVICE_ID }}
@@ -48,5 +77,14 @@ jobs:
           BARK_GROUP: ${{ secrets.BARK_GROUP }}
           FORCE_BARK: ${{ inputs.force_bark }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          SIGN_MARKER_FILE: ${{ runner.temp }}/ninebot-sign-state/done-${{ steps.bj_date.outputs.date }}
         run: node scripts/sign-runner.mjs
+
+      - name: Save today's sign completion cache
+        if: steps.check_state.outputs.skip != 'true' && steps.sign_cache.outputs.cache-hit != 'true' && steps.sign.outputs.all_success == 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ninebot-sign-state
+          key: ninebot-sign-done-${{ steps.bj_date.outputs.date }}
 

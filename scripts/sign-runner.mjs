@@ -12,9 +12,10 @@ moment.locale('zh-cn');
 const BJ_OFFSET = 8;
 
 const CONFIG = {
-    // GitHub Actions 海外节点直连国内接口，晚高峰跨境抖动较大，放宽至 20s
-    timeout: 20000,
-    retryDelays: [2000, 4000, 8000, 12000],
+    // 单次超时支持通过环境变量覆盖；单节点快失败后由 Workflow 切换全新节点/IP 重试
+    timeout: parseInt(process.env.SIGN_TIMEOUT_MS || '12000', 10),
+    retries: parseInt(process.env.SIGN_RETRIES || '3', 10),
+    retryDelays: [1500, 3000, 5000, 8000],
     headers: {
         "Accept": "application/json, text/plain, */*",
         "Accept-Encoding": "gzip, deflate, br",
@@ -49,17 +50,17 @@ class NineBot {
         console.log(`[${this.name}] ${name}: ${value}`);
     }
 
-    async makeRequest(method, url, data = null, retries = 5) {
+    async makeRequest(method, url, data = null, retries = CONFIG.retries) {
         for (let i = 0; i < retries; i++) {
             try {
-                // 每次尝试使用全新短连接，避免复用异常半开连接触发 read ECONNRESET
+                // 每次尝试使用全新 IPv4 短连接，避免复用异常半开连接触发 read ECONNRESET
                 const response = await axios({
                     method,
                     url,
                     data,
                     headers: this.headers,
                     timeout: CONFIG.timeout,
-                    httpsAgent: new https.Agent({ keepAlive: false })
+                    httpsAgent: new https.Agent({ keepAlive: false, family: 4 })
                 });
                 return response.data;
             } catch (error) {
@@ -87,9 +88,16 @@ class NineBot {
             try {
                 statusRes = await this.makeRequest("get", `${this.endpoints.status}?t=${timestamp}`);
             } catch (e) {
-                const errDetail = e.response ? `HTTP ${e.response.status} (${e.response.statusText || 'Error'})` : e.message;
+                const status = e.response?.status;
+                const errDetail = e.response ? `HTTP ${status} (${e.response.statusText || 'Error'})` : e.message;
                 this.log("验证失败", errDetail);
-                return { status: "error", summary: `网络/接口失败: ${errDetail}`, logs: this.msg, consecutiveDays: 0 };
+                return {
+                    status: "error",
+                    retryable: status !== 401 && status !== 403,
+                    summary: `网络/接口失败: ${errDetail}`,
+                    logs: this.msg,
+                    consecutiveDays: 0
+                };
             }
 
             if (statusRes.code !== 0) {
@@ -97,7 +105,7 @@ class NineBot {
                 this.log("验证失败", msg);
                 const isTokenError = statusRes.code === 401 || statusRes.code === 10001 || /token|登录|认证|auth/i.test(msg);
                 const summary = isTokenError ? `Token失效，需重新抓包: ${msg}` : `接口返回异常: ${msg}`;
-                return { status: "error", summary, logs: this.msg, consecutiveDays: 0 };
+                return { status: "error", retryable: !isTokenError, summary, logs: this.msg, consecutiveDays: 0 };
             }
 
             const data = statusRes.data || {};
@@ -129,13 +137,22 @@ class NineBot {
                 this.log("结果", "今日已签到 (接口确认)");
                 return { status: "skipped", summary: "今日已签", logs: this.msg, consecutiveDays };
             } else {
-                this.log("结果", `失败: ${signRes.msg}`);
-                return { status: "error", summary: signRes.msg || "签到失败", logs: this.msg, consecutiveDays };
+                const msg = signRes.msg || "签到失败";
+                const isTokenError = signRes.code === 401 || signRes.code === 10001 || /token|登录|认证|auth/i.test(msg);
+                this.log("结果", `失败: ${msg}`);
+                return { status: "error", retryable: !isTokenError, summary: msg, logs: this.msg, consecutiveDays };
             }
         } catch (error) {
+            const status = error.response?.status;
             const errInfo = error.response?.data?.msg || error.message;
             this.log("系统异常", errInfo);
-            return { status: "error", summary: `异常: ${errInfo}`, logs: this.msg, consecutiveDays: 0 };
+            return {
+                status: "error",
+                retryable: status !== 401 && status !== 403,
+                summary: `异常: ${errInfo}`,
+                logs: this.msg,
+                consecutiveDays: 0
+            };
         }
     }
 }
@@ -240,10 +257,14 @@ async function main() {
     const isFinalAttempt = isManual || bjHour >= 18;
 
     const forceBark = process.env.FORCE_BARK === 'true';
+    const hasFailover = process.env.HAS_FAILOVER === 'true';
     const hasSuccess = results.some(r => r.status === 'success');
     const hasError = results.some(r => r.status === 'error');
+    const hasRetryableError = results.some(r => r.status === 'error' && r.retryable !== false);
     const allSkipped = results.every(r => r.status === 'skipped');
     const isAllSuccess = !hasError && results.length > 0 && results.every(r => r.status === 'success' || r.status === 'skipped');
+    // 当前节点遇到跨境网络/临时异常且存在后续备用节点时，移交给新节点（全新 IP/线路）重试，不提前误报
+    const shouldFailover = hasFailover && hasError && hasRetryableError;
 
     // 写入当日完成标记与 GitHub Actions 输出，供后续定时轮询跳过重复请求（防止晚高峰偶发超时误报）
     if (isAllSuccess && process.env.SIGN_MARKER_FILE) {
@@ -262,10 +283,19 @@ async function main() {
 
     if (process.env.GITHUB_OUTPUT) {
         try {
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `all_success=${isAllSuccess}\n`, 'utf8');
+            fs.appendFileSync(
+                process.env.GITHUB_OUTPUT,
+                `all_success=${isAllSuccess}\nneed_failover=${shouldFailover}\n`,
+                'utf8'
+            );
         } catch (e) {
             console.warn("写入 GITHUB_OUTPUT 失败:", e.message);
         }
+    }
+
+    if (shouldFailover) {
+        console.warn("\n⚠️ 当前节点遇到网络/接口超时，将自动切换至全新的备用节点（新 IP/线路）重试，暂不触发告警。");
+        process.exit(0);
     }
 
     // 智能推送策略：

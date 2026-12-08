@@ -23,7 +23,12 @@ on:
 
 jobs:
   sign:
+    name: Sign (Primary Node)
     runs-on: ubuntu-latest
+    outputs:
+      bj_date: ${{ steps.bj_date.outputs.date }}
+      cache_hit: ${{ steps.sign_cache.outputs.cache-hit }}
+      need_failover: ${{ steps.sign.outputs.need_failover }}
     steps:
       - name: Get Beijing date
         id: bj_date
@@ -78,6 +83,9 @@ jobs:
           FORCE_BARK: ${{ inputs.force_bark }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           SIGN_MARKER_FILE: ${{ runner.temp }}/ninebot-sign-state/done-${{ steps.bj_date.outputs.date }}
+          HAS_FAILOVER: 'true'
+          SIGN_TIMEOUT_MS: '12000'
+          SIGN_RETRIES: '3'
         run: node scripts/sign-runner.mjs
 
       - name: Save today's sign completion cache
@@ -87,4 +95,94 @@ jobs:
         with:
           path: ${{ runner.temp }}/ninebot-sign-state
           key: ninebot-sign-done-${{ steps.bj_date.outputs.date }}
+
+  sign-failover:
+    name: Sign (Failover Node 1)
+    needs: sign
+    if: needs.sign.outputs.need_failover == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      need_failover: ${{ steps.sign.outputs.need_failover }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run sign runner (Failover Node 1)
+        id: sign
+        env:
+          NINEBOT_ACCOUNTS: ${{ secrets.NINEBOT_ACCOUNTS }}
+          NINEBOT_DEVICE_ID: ${{ secrets.NINEBOT_DEVICE_ID }}
+          NINEBOT_AUTHORIZATION: ${{ secrets.NINEBOT_AUTHORIZATION }}
+          NINEBOT_NAME: ${{ secrets.NINEBOT_NAME }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_URL: ${{ secrets.BARK_URL }}
+          BARK_GROUP: ${{ secrets.BARK_GROUP }}
+          FORCE_BARK: ${{ inputs.force_bark }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          SIGN_MARKER_FILE: ${{ runner.temp }}/ninebot-sign-state/done-${{ needs.sign.outputs.bj_date }}
+          HAS_FAILOVER: 'true'
+          SIGN_TIMEOUT_MS: '12000'
+          SIGN_RETRIES: '3'
+        run: node scripts/sign-runner.mjs
+
+      - name: Save today's sign completion cache
+        if: needs.sign.outputs.cache_hit != 'true' && steps.sign.outputs.all_success == 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ninebot-sign-state
+          key: ninebot-sign-done-${{ needs.sign.outputs.bj_date }}
+
+  sign-failover-2:
+    name: Sign (Failover Node 2)
+    needs: [sign, sign-failover]
+    if: needs.sign-failover.outputs.need_failover == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run sign runner (Failover Node 2 - Final)
+        id: sign
+        env:
+          NINEBOT_ACCOUNTS: ${{ secrets.NINEBOT_ACCOUNTS }}
+          NINEBOT_DEVICE_ID: ${{ secrets.NINEBOT_DEVICE_ID }}
+          NINEBOT_AUTHORIZATION: ${{ secrets.NINEBOT_AUTHORIZATION }}
+          NINEBOT_NAME: ${{ secrets.NINEBOT_NAME }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_URL: ${{ secrets.BARK_URL }}
+          BARK_GROUP: ${{ secrets.BARK_GROUP }}
+          FORCE_BARK: ${{ inputs.force_bark }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          SIGN_MARKER_FILE: ${{ runner.temp }}/ninebot-sign-state/done-${{ needs.sign.outputs.bj_date }}
+          HAS_FAILOVER: 'false'
+          SIGN_TIMEOUT_MS: '15000'
+          SIGN_RETRIES: '3'
+        run: node scripts/sign-runner.mjs
+
+      - name: Save today's sign completion cache
+        if: needs.sign.outputs.cache_hit != 'true' && steps.sign.outputs.all_success == 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ninebot-sign-state
+          key: ninebot-sign-done-${{ needs.sign.outputs.bj_date }}
 

@@ -149,39 +149,25 @@ class NineBot {
     }
 }
 
-// === 获取今日诗词 (创意部分，增加短超时防止阻塞通知) ===
-async function getPoetry() {
-    try {
-        const res = await axios.get("https://v1.jinrishici.com/all.json", { timeout: 2000 });
-        if (res.data && res.data.content) {
-            return {
-                content: res.data.content,
-                author: res.data.author,
-                origin: res.data.origin
-            };
-        }
-    } catch (e) {
-        console.error("诗词获取超时或跳过", e.message);
-    }
-    return { content: "生活原本沉闷，但跑起来就有风。", author: "九号", origin: "致骑士" };
-}
-
-// === Bark 推送 (美化排版) ===
+// === Bark 推送 (极简排版) ===
 async function sendBark(title, body, group = "Ninebot") {
     const key = process.env.BARK_KEY ? process.env.BARK_KEY.trim() : "";
     if (!key) return;
 
     try {
-        const baseUrl = process.env.BARK_URL || 'https://api.day.app';
+        const baseUrl = (process.env.BARK_URL || 'https://api.day.app').replace(/\/+$/, '');
         // Bark URL 编码处理
         const encodedTitle = encodeURIComponent(title);
         const encodedBody = encodeURIComponent(body);
-        const encodedGroup = encodeURIComponent(group);
+        const encodedGroup = encodeURIComponent(process.env.BARK_GROUP || group);
 
         // icon: 使用九号相关的图标或者通用的滑板车图标
-        const url = `${baseUrl}/${key}/${encodedTitle}/${encodedBody}?group=${encodedGroup}&icon=https://cdn-icons-png.flaticon.com/512/15220/15220391.png `;
+        const url = `${baseUrl}/${key}/${encodedTitle}/${encodedBody}?group=${encodedGroup}&icon=https://cdn-icons-png.flaticon.com/512/15220/15220391.png`;
 
-        await axios.get(url, { timeout: 5000 });
+        await axios.get(url, {
+            timeout: 5000,
+            httpsAgent: new https.Agent({ keepAlive: false })
+        });
         console.log("Bark 推送成功 ✅");
     } catch (e) {
         console.error("Bark 推送失败 ❌:", e.message);
@@ -227,66 +213,32 @@ async function handleSign(req) {
     // === 推送逻辑 ===
     // 只有在 action='bark' (手动点击推送) 或 action='sign' (定时任务执行) 时才推送
     if (action === 'bark' || action === 'sign') {
-        const poem = await getPoetry();
-        // 日期格式优化：01-26 周一
         const dateStr = moment().utcOffset(BJ_OFFSET).format('MM-DD dddd');
+        const hasError = results.some(r => r.status === 'error');
+        const title = hasError
+            ? `🚨 九号签到失败 • ${dateStr}`
+            : `🛵 九号签到 • ${dateStr}`;
 
-        // 统计摘要：判断是否全部成功
-        const isAllSuccess = results.every(r => r.status === 'success' || r.status === 'skipped');
-        // 标题图标：全对用摩托，有错用警示
-        const titleIcon = isAllSuccess ? "🛵" : "🚨";
-
-        // 1. 标题：极简风格
-        const title = `${titleIcon} 九号出行 • ${dateStr}`;
-
-        // 2. 正文构建
-        let body = "";
-
-        // --- A. 结果列表区域 (置顶) ---
-        results.forEach((r, index) => {
-            let statusIcon = "";
-            let statusText = "";
-
-            switch(r.status) {
+        const lines = results.map((r) => {
+            switch (r.status) {
                 case 'success':
-                    statusIcon = "✅"; statusText = "签到成功"; break;
+                    return `${r.name} ✅ 签到成功 · 连签 ${r.consecutiveDays} 天`;
                 case 'skipped':
-                    statusIcon = "☕️"; statusText = "今日已签"; break;
+                    return `${r.name} ☕️ 今日已签 · 连签 ${r.consecutiveDays} 天`;
                 case 'waiting':
-                    statusIcon = "⏳"; statusText = "等待执行"; break;
+                    return `${r.name} ⏳ 等待签到 · 连签 ${r.consecutiveDays} 天`;
                 case 'error':
-                    statusIcon = "❌"; statusText = "执行失败"; break;
+                    return `${r.name} ❌ ${r.summary}`;
                 default:
-                    statusIcon = "❓"; statusText = "未知状态";
-            }
-
-            // 第一行：名字 + 状态图标
-            body += `\n「 ${r.name} 」 ${statusIcon} - ${statusText}\n`;
-
-            // 第二行：具体状态文字 + 连签天数
-            body += `\n${statusText}  |  📅 连签 ${r.consecutiveDays} 天\n`;
-
-            // 错误详情 (如果有)
-            if (r.status === 'error') {
-                body += `👉 错误: ${r.summary}\n`;
-            }
-
-            // 如果不是最后一个账号，加一条细分割线
-            if (index < results.length - 1) {
-                body += `────────────────\n`;
+                    return `${r.name} ❓ 未知状态`;
             }
         });
 
-        // --- B. 分割区域 ---
-        body += `\n━━━━━━━━━━━━━━\n\n`;
+        if (hasError) {
+            lines.push('请在 24:00 前检查 Token 或手动签到');
+        }
 
-        // --- C. 诗词区域 (底部) ---
-        // 增加引号装饰
-        body += `❝ ${poem.content} ❞\n`;
-        // 尝试通过空格模拟右对齐落款 (Bark对空格支持有限，但在通知栏通常有效)
-        body += `\n                  —— ${poem.author}《${poem.origin}》`;
-
-        await sendBark(title, body);
+        await sendBark(title, lines.join('\n'));
     }
 
     return NextResponse.json({

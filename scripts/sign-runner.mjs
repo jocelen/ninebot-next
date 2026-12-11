@@ -157,22 +157,6 @@ class NineBot {
     }
 }
 
-async function getPoetry() {
-    try {
-        const res = await axios.get("https://v1.jinrishici.com/all.json", { timeout: 2000 });
-        if (res.data && res.data.content) {
-            return {
-                content: res.data.content,
-                author: res.data.author,
-                origin: res.data.origin
-            };
-        }
-    } catch (e) {
-        console.error("诗词获取超时或跳过", e.message);
-    }
-    return { content: "生活原本沉闷，但跑起来就有风。", author: "九号", origin: "致骑士" };
-}
-
 async function sendBark(title, body, group = "Ninebot") {
     const key = process.env.BARK_KEY ? process.env.BARK_KEY.trim() : "";
     if (!key) {
@@ -309,41 +293,29 @@ async function main() {
     const shouldSendBark = forceBark || hasSuccess || shouldSendErrorBark;
 
     if (shouldSendBark) {
-        const poem = await getPoetry();
         const dateStr = nowBj.format('MM-DD dddd');
-        const titleIcon = isAllSuccess ? "🛵" : "🚨";
-        const titlePrefix = !isAllSuccess && isFinalAttempt ? "【终极告警】" : "";
-        const title = `${titleIcon} ${titlePrefix}九号出行 • ${dateStr}`;
+        const title = isAllSuccess
+            ? `🛵 九号签到 • ${dateStr}`
+            : `🚨 九号签到失败 • ${dateStr}`;
 
-        let body = "";
-        if (!isAllSuccess && isFinalAttempt) {
-            body += `⚠️ 今日多次重试均未成功，请在 24:00 前尽快检查 Token 或手动签到！\n────────────────\n`;
-        }
-
-        results.forEach((r, index) => {
-            let statusIcon = "";
-            let statusText = "";
+        const lines = results.map((r) => {
             switch (r.status) {
-                case 'success': statusIcon = "✅"; statusText = "签到成功"; break;
-                case 'skipped': statusIcon = "☕️"; statusText = "今日已签"; break;
-                case 'error': statusIcon = "❌"; statusText = "执行失败"; break;
-                default: statusIcon = "❓"; statusText = "未知状态";
-            }
-            body += `\n「 ${r.name} 」 ${statusIcon} - ${statusText}\n`;
-            body += `\n${statusText}  |  📅 连签 ${r.consecutiveDays} 天\n`;
-            if (r.status === 'error') {
-                body += `👉 错误: ${r.summary}\n`;
-            }
-            if (index < results.length - 1) {
-                body += `────────────────\n`;
+                case 'success':
+                    return `${r.name} ✅ 签到成功 · 连签 ${r.consecutiveDays} 天`;
+                case 'skipped':
+                    return `${r.name} ☕️ 今日已签 · 连签 ${r.consecutiveDays} 天`;
+                case 'error':
+                    return `${r.name} ❌ ${r.summary}`;
+                default:
+                    return `${r.name} ❓ 未知状态`;
             }
         });
 
-        body += `\n━━━━━━━━━━━━━━\n\n`;
-        body += `❝ ${poem.content} ❞\n`;
-        body += `\n                  —— ${poem.author}《${poem.origin}》`;
+        if (!isAllSuccess && isFinalAttempt) {
+            lines.push('请在 24:00 前检查 Token 或手动签到');
+        }
 
-        await sendBark(title, body);
+        await sendBark(title, lines.join('\n'));
     } else {
         if (hasError && !isFinalAttempt) {
             console.log(`ℹ️ [北京时间 ${bjHour}点] 部分或全部账号签到失败，但当前处于白天重试窗口（全天 06:17 ~ 18:45 多时段自动重试）。`);
